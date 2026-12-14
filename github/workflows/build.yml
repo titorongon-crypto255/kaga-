@@ -1,0 +1,384 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.floatingai"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.floatingai"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+              </queries>
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".FloatingService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating voice assistant" />
+                  </service>
+                  <service android:name=".AssistantService" android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/example/floatingai
+          cat > app/src/main/java/com/example/floatingai/Ai.kt <<'EOF'
+          package com.example.floatingai
+
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          object Ai {
+              fun ask(key: String, q: String): String {
+                  return try {
+                      val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                      c.requestMethod = "POST"
+                      c.connectTimeout = 15000
+                      c.readTimeout = 30000
+                      c.setRequestProperty("x-api-key", key)
+                      c.setRequestProperty("anthropic-version", "2023-06-01")
+                      c.setRequestProperty("content-type", "application/json")
+                      c.doOutput = true
+                      val body = JSONObject()
+                          .put("model", "claude-sonnet-5-5")
+                          .put("max_tokens", 400)
+                          .put("system", "তুমি একটি ভয়েস অ্যাসিস্ট্যান্ট। খুব সংক্ষেপে সহজ বাংলায় উত্তর দাও।")
+                          .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", q)))
+                      c.outputStream.use { it.write(body.toString().toByteArray()) }
+                      val code = c.responseCode
+                      val s = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().readText()
+                      if (code !in 200..299) "ত্রুটি $code, API key ঠিক আছে কিনা দেখুন"
+                      else JSONObject(s).getJSONArray("content").getJSONObject(0).getString("text")
+                  } catch (e: Exception) { "ইন্টারনেট সমস্যা" }
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/floatingai
+          cat > app/src/main/java/com/example/floatingai/AssistantService.kt <<'EOF'
+          package com.example.floatingai
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import android.os.Bundle
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          class AssistantService : AccessibilityService() {
+              companion object { var instance: AssistantService? = null }
+
+              override fun onServiceConnected() { instance = this }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+              override fun onDestroy() { instance = null; super.onDestroy() }
+
+              private fun swipe(x1: Float, y1: Float, x2: Float, y2: Float) {
+                  val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, 300)).build()
+                  dispatchGesture(g, null, null)
+              }
+
+              fun scroll(down: Boolean) {
+                  val m = resources.displayMetrics
+                  val x = m.widthPixels / 2f
+                  val h = m.heightPixels.toFloat()
+                  if (down) swipe(x, h * 0.75f, x, h * 0.25f) else swipe(x, h * 0.25f, x, h * 0.75f)
+              }
+
+              fun clickText(t: String): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  for (n in root.findAccessibilityNodeInfosByText(t)) {
+                      var c: AccessibilityNodeInfo? = n
+                      while (c != null && !c.isClickable) c = c.parent
+                      if (c != null) { c.performAction(AccessibilityNodeInfo.ACTION_CLICK); return true }
+                  }
+                  return false
+              }
+
+              fun typeText(t: String): Boolean {
+                  val f = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+                  val b = Bundle()
+                  b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, t)
+                  return f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b)
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/floatingai
+          cat > app/src/main/java/com/example/floatingai/FloatingService.kt <<'EOF'
+          package com.example.floatingai
+
+          import android.accessibilityservice.AccessibilityService
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.Settings
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.core.app.NotificationCompat
+          import androidx.core.app.ServiceCompat
+          import java.util.Locale
+          import kotlin.math.abs
+
+          class FloatingService : Service(), TextToSpeech.OnInitListener {
+              private lateinit var wm: WindowManager
+              private var bubble: TextView? = null
+              private lateinit var lp: WindowManager.LayoutParams
+              private var tts: TextToSpeech? = null
+              private var recognizer: SpeechRecognizer? = null
+              private val main = Handler(Looper.getMainLooper())
+              private var auto = false
+              private var lastSignal = ""
+              private val IDLE = Color.parseColor("#6C5CE7")
+              private val LISTEN = Color.parseColor("#E17055")
+
+              private val autoTask = object : Runnable {
+                  override fun run() {
+                      if (!auto) return
+                      Thread {
+                          val r = Scanner.scan()
+                          main.post {
+                              if (r.signal == "BUY" || r.signal == "SELL") {
+                                  if (r.signal != lastSignal) { lastSignal = r.signal; say(r.text) }
+                              } else lastSignal = ""
+                          }
+                      }.start()
+                      main.postDelayed(this, 60000)
+                  }
+              }
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("ai", "AI", NotificationManager.IMPORTANCE_LOW))
+                  val n: Notification = NotificationCompat.Builder(this, "ai")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("ভাসমান AI চালু আছে").build()
+                  ServiceCompat.startForeground(this, 1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+
+                  if (!Settings.canDrawOverlays(this)) { stopSelf(); return }
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  tts = TextToSpeech(this, this)
+
+                  val b = TextView(this).apply {
+                      text = "🎙"; textSize = 26f; gravity = Gravity.CENTER
+                      background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(IDLE) }
+                  }
+                  val s = (64 * resources.displayMetrics.density).toInt()
+                  lp = WindowManager.LayoutParams(
+                      s, s, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 40; y = 300 }
+
+                  b.setOnTouchListener(object : View.OnTouchListener {
+                      var sx = 0; var sy = 0; var tx = 0f; var ty = 0f; var moved = false
+                      override fun onTouch(v: View, e: MotionEvent): Boolean {
+                          when (e.action) {
+                              MotionEvent.ACTION_DOWN -> { sx = lp.x; sy = lp.y; tx = e.rawX; ty = e.rawY; moved = false }
+                              MotionEvent.ACTION_MOVE -> {
+                                  val dx = (e.rawX - tx).toInt(); val dy = (e.rawY - ty).toInt()
+                                  if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                                  if (moved) { lp.x = sx + dx; lp.y = sy + dy; wm.updateViewLayout(b, lp) }
+                              }
+                              MotionEvent.ACTION_UP -> if (!moved) listen()
+                          }
+                          return true
+                      }
+                  })
+                  wm.addView(b, lp)
+                  bubble = b
+              }
+
+              override fun onInit(status: Int) {
+                  if (status == TextToSpeech.SUCCESS) {
+                      val r = tts?.setLanguage(Locale("bn", "BD"))
+                      if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) tts?.setLanguage(Locale.US)
+                      say("আমি তৈরি, আমাকে চাপ দিয়ে কথা বলুন")
+                  }
+              }
+
+              private fun say(t: String) {
+                  Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+                  tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "ai")
+              }
+
+              private fun setColor(c: Int) { (bubble?.background as? GradientDrawable)?.setColor(c) }
+
+              private fun listen() {
+                  if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      say("আগে মাইক পারমিশন দিন"); return
+                  }
+                  recognizer?.destroy()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+                  recognizer?.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(p: Bundle?) { setColor(LISTEN) }
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(v: Float) {}
+                      override fun onBufferReceived(b: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onError(e: Int) { setColor(IDLE) }
+                      override fun onPartialResults(b: Bundle?) {}
+                      override fun onEvent(t: Int, b: Bundle?) {}
+                      override fun onResults(b: Bundle?) {
+                          setColor(IDLE)
+                          val t = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                          if (t != null) handle(t)
+                      }
+                  })
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
+                  recognizer?.startListening(i)
+              }
+
+              private fun has(t: String, vararg w: String) = w.any { t.contains(it) }
+
+              private fun handle(raw: String) {
+                  val t = raw.lowercase(Locale.ROOT)
+                  val acc = AssistantService.instance
+                  fun needAcc(f: (AssistantService) -> Unit) {
+                      if (acc == null) say("অ্যাক্সেসিবিলিটি চালু করুন") else f(acc)
+                  }
+                  when {
+                      has(t, "অটো", "auto") && has(t, "বন্ধ", "stop") -> { auto = false; say("অটো স্ক্যান বন্ধ") }
+                      has(t, "অটো", "auto") -> {
+                          auto = true; main.removeCallbacks(autoTask); main.post(autoTask)
+                          say("অটো স্ক্যান চালু, সিগন্যাল পেলে জানাব")
+                      }
+                      has(t, "সিগন্যাল", "সিগনাল", "মার্কেট", "স্ক্যান", "signal", "market") -> {
+                          say("স্ক্যান করছি")
+                          Thread { val r = Scanner.scan(); main.post { say(r.text) } }.start()
+                      }
+                      has(t, "স্ক্রল", "scroll") -> needAcc { it.scroll(has(t, "নিচে", "নিচ", "down")) }
+                      has(t, "পিছনে", "পেছনে", "back") -> needAcc { it.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK) }
+                      has(t, "হোম", "home") -> needAcc { it.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME) }
+                      has(t, "ক্লিক", "click") -> needAcc {
+                          val q = clean(t, "ক্লিক", "click", "করো", "কর", "চাপো")
+                          say(if (it.clickText(q)) "ক্লিক করলাম" else "খুঁজে পাইনি")
+                      }
+                      has(t, "সার্চ", "খুঁজ", "search") -> {
+                          val q = clean(t, "সার্চ", "খুঁজ", "search", "ইউটিউবে", "ইউটিউব", "youtube", "করো", "কর")
+                          val url = if (has(t, "ইউটিউব", "youtube")) "https://www.youtube.com/results?search_query="
+                          else "https://www.google.com/search?q="
+                          launch(Intent(Intent.ACTION_VIEW, Uri.parse(url + Uri.encode(q))))
+                          say("সার্চ করছি")
+                      }
+                      has(t, "খোল", "ঢুক", "চালু", "open") -> openApp(t)
+                      else -> askAi(raw)
+                  }
+              }
+
+              private fun clean(t: String, vararg w: String): String {
+                  var s = t
+                  w.forEach { s = s.replace(it, " ") }
+                  return s.trim().replace(Regex("\\s+"), " ")
+              }
+
+              private fun launch(i: Intent) {
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  try { startActivity(i) } catch (e: Exception) { say("খুলতে পারিনি") }
+              }
+
+              private fun openApp(t: String) {
+                  val names = mapOf(
+                      "ইউটিউব" to "youtube", "ফেসবুক" to "facebook", "হোয়াটসঅ্যাপ" to "whatsapp",
+                      "ক্রোম" to "chrome", "সেটিং" to "settings", "ক্যামেরা" to "camera",
+                      "ইনস্টাগ্রাম" to "instagram", "টেলিগ্রাম" to "telegram", "গ্যালারি" to "gallery",
+                      "মেসেঞ্জার" to "messenger", "টিকটক" to "tiktok", "গুগল" to "google"
+                  )
+                  val kw = names.entries.firstOrNull { t.contains(it.key) }?.value
+                      ?: clean(t, "খোলো", "খোল", "ঢুকো", "ঢুক", "চালু", "করো", "কর", "open", "app", "অ্যাপ")
+                  if (kw.isBlank()) { say("কোন অ্যাপ?"); return }
+                  val pm = packageManager
+                  val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                  val hit = apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(kw) }
+                  val li = hit?.let { pm.getLaunchIntentForPackage(it.activityInfo.packageName) }
+                  if (li != null) { launch(li); say("খুলছি") } else say("অ্যাপ পাইনি")
+              }
+
+              private fun askAi(q: String) {
+                  val key = getSharedPreferences("p", MODE_PRIVATE).getString("key", "") ?: ""
+                  if (key.isBlank()) { say("অ্যাপে গিয়ে API key দিন"); return }
+                  Toast.makeText(this, "ভাবছি...", Toast.LENGTH_SHORT).show()
+      
